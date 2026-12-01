@@ -2,7 +2,7 @@
   "type": "object",
   "required": [
     "id",
-    "Name",
+    "name",
     "descriptionCz",
     "descriptionEn",
     "type",
@@ -39,7 +39,7 @@
       "description": "Persistent identifier (DOI) for the repository records in NKR.",
       "readOnly": true
     },
-    "Name": {
+    "name": {
       "type": "string",
       "maxLength": 128,
       "title": "Repository name",
