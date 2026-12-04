@@ -34,9 +34,6 @@ STRING_FORMAT_TO_DOCUMENTATION_TYPE = {
     "email": "email",
     "date": "date",
 }
-JSON_TYPE_TO_MAXIMUM_CARDINALITY = {
-    "array": "n",
-}
 
 
 @dataclass(frozen=True)
@@ -78,7 +75,10 @@ def generate_docs(schema_paths: list[Path]) -> list[Path]:
 
     Remove stale top-level Markdown files from the documentation directory.
     """
-    homepage = homepage_markdown()
+    schemas = {
+        path: json.loads(path.read_text(encoding="utf-8")) for path in schema_paths
+    }
+    homepage = homepage_markdown(schemas)
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     index_path = DOCS_DIR / "index.md"
     expected_paths = {
@@ -91,10 +91,7 @@ def generate_docs(schema_paths: list[Path]) -> list[Path]:
     index_path.write_text(homepage, encoding="utf-8")
     written = [index_path]
 
-    for schema_path in schema_paths:
-        with schema_path.open("r", encoding="utf-8") as schema_file:
-            schema = json.load(schema_file)
-
+    for schema_path, schema in schemas.items():
         output_path = DOCS_DIR / f"{_schema_slug(schema_path)}.md"
         output_path.write_text(schema_to_markdown(schema), encoding="utf-8")
         written.append(output_path)
@@ -121,32 +118,95 @@ def schema_version() -> str:
     raise ValueError("Could not determine the NKR schema version")
 
 
-def homepage_markdown() -> str:
+def homepage_markdown(schemas: dict[Path, dict[str, Any]]) -> str:
     version = schema_version()
     sections = [
         "Schema documentation for the National Catalogue of Repositories (NKR), "
         "developed by the National Library of Technology, Prague within the CARDS project.",
         f"## Schema version {version}",
     ]
-
-    version_key = tuple(map(int, version.split(".")))
-    diagrams = []
-    for path in (DOCS_DIR / "images").glob("v*.png"):
-        match = re.fullmatch(rf"v\.?({VERSION_PATTERN})", path.stem)
-        if match:
-            diagram_version = match.group(1)
-            diagram_key = tuple(map(int, diagram_version.split(".")))
-            if diagram_key <= version_key:
-                diagrams.append((diagram_key, path.name, diagram_version))
-
-    if diagrams:
-        _, filename, diagram_version = max(diagrams)
+    if schemas:
         sections.extend([
-            f"The following diagram shows the NKR domain model for version {diagram_version}.",
-            f"![NKR schema model version {diagram_version}](images/{filename})",
+            f"The following diagram shows the NKR domain model for version {version}.",
+            domain_model_diagram(schemas),
         ])
 
     return "\n\n".join(sections) + "\n"
+
+
+def domain_model_diagram(schemas: dict[Path, dict[str, Any]]) -> str:
+    """Render the schema types and their Cordra handle references."""
+    types = {
+        path.name.removesuffix(".schema.json"): schema for path, schema in schemas.items()
+    }
+    relationships = [
+        (source, target, cardinality)
+        for source, schema in types.items()
+        for target, cardinality in _iter_handle_relationships(schema)
+    ]
+    names = sorted(types.keys() | {target for _, target, _ in relationships})
+    node_ids = {name: f"node{index}" for index, name in enumerate(names)}
+
+    lines = [
+        "```mermaid",
+        "---",
+        "config:",
+        "  layout: elk",
+        "  elk:",
+        "    mergeEdges: false",
+        "  flowchart:",
+        "    curve: linear",
+        "    nodeSpacing: 65",
+        "    rankSpacing: 95",
+        "---",
+        "flowchart LR",
+    ]
+    for name in names:
+        # Mermaid uses #NN; entities inside quoted labels.
+        label = re.sub(r'[^\w .-]', lambda match: f"#{ord(match[0])};", name)
+        lines.append(f'    {node_ids[name]}("{label}")')
+    for source, target, cardinality in relationships:
+        lines.append(f'    {node_ids[source]} -->|"{cardinality}"| {node_ids[target]}')
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def _iter_handle_relationships(
+    schema: dict[str, Any],
+    required: bool = True,
+    parent_minimum: int = 1,
+    parent_maximum: int | None = 1,
+) -> Iterable[tuple[str, str]]:
+    """Count references per source object, including enclosing array bounds."""
+    minimum, maximum = _occurrence_bounds(schema, required)
+    minimum *= parent_minimum
+    if maximum == 0 or parent_maximum == 0:
+        maximum = 0
+    elif maximum is None or parent_maximum is None:
+        maximum = None
+    else:
+        maximum *= parent_maximum
+
+    reference = _handle_reference(schema)
+    if isinstance(reference, dict):
+        targets = set(reference.get("types", []))
+        # A reference that allows multiple types need not point to any one type.
+        target_minimum = minimum if len(targets) == 1 else 0
+        for target in sorted(targets):
+            yield target, _format_cardinality(target_minimum, maximum)
+
+    required_properties = set(schema.get("required", []))
+    for name, child in schema.get("properties", {}).items():
+        if isinstance(child, dict):
+            yield from _iter_handle_relationships(
+                child, name in required_properties, minimum, maximum
+            )
+
+    items = schema.get("items")
+    if schema.get("type") == "array" and isinstance(items, dict):
+        yield from _iter_handle_relationships(
+            items, parent_minimum=minimum, parent_maximum=maximum
+        )
 
 
 def schema_paths() -> list[Path]:
@@ -278,24 +338,25 @@ def documentation_cardinality(
     required: set[str],
 ) -> str:
     """Return scalar occurrence or array item cardinality."""
-    is_required = property_name in required
+    return _format_cardinality(*_occurrence_bounds(schema, property_name in required))
 
+
+def _occurrence_bounds(schema: dict[str, Any], is_required: bool) -> tuple[int, int | None]:
     if schema.get("type") == "array":
-        minimum = schema.get("minItems", 0) if is_required else 0
-        maximum = schema.get("maxItems", "n")
-    else:
-        minimum = 1 if is_required else 0
-        maximum = 1
+        return schema.get("minItems", 0) if is_required else 0, schema.get("maxItems")
+    return int(is_required), 1
 
-    return f"{minimum}..{maximum}"
+
+def _format_cardinality(minimum: int, maximum: int | None) -> str:
+    return f"{minimum}..{'n' if maximum is None else maximum}"
+
+
+def _handle_reference(schema: dict[str, Any]) -> Any:
+    return schema.get("cordra", {}).get("type", {}).get("handleReference")
 
 
 def _is_handle_reference(schema: dict[str, Any]) -> bool:
-    return bool(
-        schema.get("cordra", {})
-        .get("type", {})
-        .get("handleReference")
-    )
+    return bool(_handle_reference(schema))
 
 
 def _schema_slug(schema_path: Path) -> str:

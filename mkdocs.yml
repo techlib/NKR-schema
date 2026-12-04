@@ -15,6 +15,20 @@ theme:
 extra_css:
   - stylesheets/extra.css
 
+extra_javascript:
+  - path: mermaid.mjs
+    type: module
+
+hooks:
+  - scripts/mkdocs_hooks.py
+
+markdown_extensions:
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
 nav:
   - Introduction: index.md
   - AAI Integration: aai-integration.md
