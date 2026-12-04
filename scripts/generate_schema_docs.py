@@ -1,9 +1,10 @@
-"""Generate Markdown documentation tables from Cordra JSON schemas."""
+"""Generate MkDocs pages from Cordra JSON schemas."""
 
 from __future__ import annotations
 
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -13,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS_DIR = PROJECT_ROOT / "schemas"
 DOCS_DIR = PROJECT_ROOT / "docs"
 MKDOCS_FILE = PROJECT_ROOT / "mkdocs.yml"
+VERSION_PATTERN = r"[0-9]+\.[0-9]+\.[0-9]+"
 
 TABLE_HEADER = "id | name | data type | cardinality | description"
 TABLE_SEPARATOR = "-- | -- | -- | -- | --"
@@ -72,20 +74,22 @@ def iter_field_rows(schema: dict[str, Any]) -> Iterable[FieldRow]:
 
 
 def generate_docs(schema_paths: list[Path]) -> list[Path]:
-    """Generate one Markdown file per ``*.schema.json`` file.
+    """Generate the homepage and one Markdown file per schema.
 
-    Top-level Markdown files in ``DOCS_DIR`` that do not match a schema in
-    ``SCHEMAS_DIR`` are removed, except for the homepage.
+    Remove stale top-level Markdown files from the documentation directory.
     """
+    homepage = homepage_markdown()
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
+    index_path = DOCS_DIR / "index.md"
     expected_paths = {
         DOCS_DIR / f"{_schema_slug(schema_path)}.md"
         for schema_path in schema_paths
     }
-    expected_paths.add(DOCS_DIR / "index.md")
+    expected_paths.add(index_path)
 
     _remove_stale_docs(expected_paths)
+    index_path.write_text(homepage, encoding="utf-8")
+    written = [index_path]
 
     for schema_path in schema_paths:
         with schema_path.open("r", encoding="utf-8") as schema_file:
@@ -95,6 +99,54 @@ def generate_docs(schema_paths: list[Path]) -> list[Path]:
         output_path.write_text(schema_to_markdown(schema), encoding="utf-8")
         written.append(output_path)
     return written
+
+
+def schema_version() -> str:
+    """Resolve the version from a release branch, a reachable tag, or README."""
+    for args in (
+        ("branch", "--show-current"),
+        ("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*"),
+    ):
+        result = subprocess.run(
+            ["git", *args], cwd=PROJECT_ROOT, capture_output=True, text=True
+        )
+        match = re.fullmatch(rf"v({VERSION_PATTERN})", result.stdout.strip())
+        if result.returncode == 0 and match:
+            return match.group(1)
+
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    match = re.search(rf"^Latest version: ({VERSION_PATTERN})[ \t]*$", readme, re.MULTILINE)
+    if match:
+        return match.group(1)
+    raise ValueError("Could not determine the NKR schema version")
+
+
+def homepage_markdown() -> str:
+    version = schema_version()
+    sections = [
+        "Schema documentation for the National Catalogue of Repositories (NKR), "
+        "developed by the National Library of Technology, Prague within the CARDS project.",
+        f"## Schema version {version}",
+    ]
+
+    version_key = tuple(map(int, version.split(".")))
+    diagrams = []
+    for path in (DOCS_DIR / "images").glob("v*.png"):
+        match = re.fullmatch(rf"v\.?({VERSION_PATTERN})", path.stem)
+        if match:
+            diagram_version = match.group(1)
+            diagram_key = tuple(map(int, diagram_version.split(".")))
+            if diagram_key <= version_key:
+                diagrams.append((diagram_key, path.name, diagram_version))
+
+    if diagrams:
+        _, filename, diagram_version = max(diagrams)
+        sections.extend([
+            f"The following diagram shows the NKR domain model for version {diagram_version}.",
+            f"![NKR schema model version {diagram_version}](images/{filename})",
+        ])
+
+    return "\n\n".join(sections) + "\n"
 
 
 def schema_paths() -> list[Path]:
